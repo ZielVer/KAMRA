@@ -487,6 +487,70 @@ private record FilterContext(
     long recordStartTime
 ) {}
 
+private static class FaceSmoother {
+    private static final double ALPHA = 0.45; // Lower = smoother (0.3-0.5), Higher = snappier
+    private static final int MAX_MISSED_FRAMES = 6;
+
+    private boolean hasTrack = false;
+    private double smoothX, smoothY, smoothW, smoothH;
+    private int missedFrames = 0;
+
+    public Rect update(RectVector detectedFaces) {
+        if (detectedFaces != null && detectedFaces.size() > 0) {
+            // Pick the largest detected face (ignores small background false positives)
+            Rect best = detectedFaces.get(0);
+            int bestArea = best.width() * best.height();
+            for (long i = 1; i < detectedFaces.size(); i++) {
+                Rect candidate = detectedFaces.get(i);
+                int area = candidate.width() * candidate.height();
+                if (area > bestArea) {
+                    best = candidate;
+                    bestArea = area;
+                }
+            }
+
+            double rawX = best.x() * 2.0;
+            double rawY = best.y() * 2.0;
+            double rawW = best.width() * 2.0;
+            double rawH = best.height() * 2.0;
+
+            if (!hasTrack) {
+                smoothX = rawX;
+                smoothY = rawY;
+                smoothW = rawW;
+                smoothH = rawH;
+                hasTrack = true;
+            } else {
+                // Snap immediately if user moved very far, otherwise smooth
+                double jumpDist = Math.hypot(rawX - smoothX, rawY - smoothY);
+                if (jumpDist > rawW * 0.8) {
+                    smoothX = rawX;
+                    smoothY = rawY;
+                    smoothW = rawW;
+                    smoothH = rawH;
+                } else {
+                    smoothX += ALPHA * (rawX - smoothX);
+                    smoothY += ALPHA * (rawY - smoothY);
+                    smoothW += ALPHA * (rawW - smoothW);
+                    smoothH += ALPHA * (rawH - smoothH);
+                }
+            }
+            missedFrames = 0;
+        } else if (hasTrack) {
+            missedFrames++;
+            if (missedFrames > MAX_MISSED_FRAMES) {
+                hasTrack = false;
+                return null;
+            }
+        } else {
+            return null;
+        }
+
+        return new Rect((int) Math.round(smoothX), (int) Math.round(smoothY),
+                (int) Math.round(smoothW), (int) Math.round(smoothH));
+    }
+}
+
 private static abstract class Filter {
     private final String name;
 
@@ -590,6 +654,7 @@ private static class Camcorder90sFilter extends Filter {
 }
 
 private static class ShadesFilter extends Filter {
+    private final FaceSmoother faceSmoother = new FaceSmoother();
     private final OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
     private final RectVector detectedFaces = new RectVector();
     private final Mat grayMat = new Mat();
@@ -636,19 +701,19 @@ private static class ShadesFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 4, 0,
+        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
                 new org.bytedeco.opencv.opencv_core.Size(40, 40),
                 new org.bytedeco.opencv.opencv_core.Size());
 
         Graphics2D g2d = ctx.image().createGraphics();
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 
-        for (long i = 0; i < detectedFaces.size(); i++) {
-            Rect r = detectedFaces.get(i);
-            int fx = r.x() * 2;
-            int fy = r.y() * 2;
-            int fw = r.width() * 2;
-            int fh = r.height() * 2;
+        Rect face = faceSmoother.update(detectedFaces);
+        if (face != null) {
+            int fx = face.x();
+            int fy = face.y();
+            int fw = face.width();
+            int fh = face.height();
 
             int shadesW = (int) (fw * 0.90);
             int shadesH = (int) (fh * 0.30);
@@ -670,6 +735,7 @@ private static class ShadesFilter extends Filter {
 }
 
 private static class DogFilter extends Filter {
+    private final FaceSmoother faceSmoother = new FaceSmoother();
     private final OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
     private final RectVector detectedFaces = new RectVector();
     //private final RectVector detectedMouths = new RectVector();
@@ -733,19 +799,19 @@ private static class DogFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 4, 0,
+        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
                 new org.bytedeco.opencv.opencv_core.Size(40, 40),
                 new org.bytedeco.opencv.opencv_core.Size());
 
         Graphics2D g2d = ctx.image().createGraphics();
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 
-        for (long i = 0; i < detectedFaces.size(); i++) {
-            Rect r = detectedFaces.get(i);
-            int fx = r.x() * 2;
-            int fy = r.y() * 2;
-            int fw = r.width() * 2;
-            int fh = r.height() * 2;
+        Rect face = faceSmoother.update(detectedFaces);
+        if (face != null) {
+            int fx = face.x();
+            int fy = face.y();
+            int fw = face.width();
+            int fh = face.height();
 
             int dogW = (int) (fw * 1.35);
             int dogH = (int) (fh * 1.15);
@@ -760,7 +826,6 @@ private static class DogFilter extends Filter {
                 g2d.fillRect(dogX + (int) (dogW * 0.08), dogY, (int) (dogW * 0.36), dogH);
                 g2d.fillRect(dogX + (int) (dogW * 0.56), dogY, (int) (dogW * 0.36), dogH);
             }
-                
         }
 
         g2d.dispose();
@@ -768,6 +833,7 @@ private static class DogFilter extends Filter {
 }
 
 private static class NameKierFilter extends Filter {
+    private final FaceSmoother faceSmoother = new FaceSmoother();
     private final OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
     private final RectVector detectedFaces = new RectVector();
     private final Mat grayMat = new Mat();
@@ -814,19 +880,19 @@ private static class NameKierFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 4, 0,
+        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
                 new org.bytedeco.opencv.opencv_core.Size(40, 40),
                 new org.bytedeco.opencv.opencv_core.Size());
 
         Graphics2D g2d = ctx.image().createGraphics();
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 
-        for (long i = 0; i < detectedFaces.size(); i++) {
-            Rect r = detectedFaces.get(i);
-            int fx = r.x() * 2;
-            int fy = r.y() * 2;
-            int fw = r.width() * 2;
-            int fh = r.height() * 2;
+        Rect face = faceSmoother.update(detectedFaces);
+        if (face != null) {
+            int fx = face.x();
+            int fy = face.y();
+            int fw = face.width();
+            int fh = face.height();
 
             int nameKierW = (int) (fw * 0.90);
             int nameKierH = (int) (fh * 0.30);
@@ -848,6 +914,7 @@ private static class NameKierFilter extends Filter {
 }
 
 private static class GuessWhoFilter extends Filter {
+    private final FaceSmoother faceSmoother = new FaceSmoother();
     private final OpenCVFrameConverter.ToMat toMatConverter = new OpenCVFrameConverter.ToMat();
     private final RectVector detectedFaces = new RectVector();
     private final Mat grayMat = new Mat();
@@ -894,19 +961,19 @@ private static class GuessWhoFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 4, 0,
+        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
                 new org.bytedeco.opencv.opencv_core.Size(40, 40),
                 new org.bytedeco.opencv.opencv_core.Size());
 
         Graphics2D g2d = ctx.image().createGraphics();
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 
-        for (long i = 0; i < detectedFaces.size(); i++) {
-            Rect r = detectedFaces.get(i);
-            int fx = r.x() * 2;
-            int fy = r.y() * 2;
-            int fw = r.width() * 2;
-            int fh = r.height() * 2;
+        Rect face = faceSmoother.update(detectedFaces);
+        if (face != null) {
+            int fx = face.x();
+            int fy = face.y();
+            int fw = face.width();
+            int fh = face.height();
 
             int handsW = (int) (fw * 1.20);
             int handsH = (int) (fh * 1);
