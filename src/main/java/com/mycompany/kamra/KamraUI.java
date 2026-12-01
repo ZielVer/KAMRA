@@ -51,6 +51,9 @@ import java.nio.file.attribute.BasicFileAttributes;
 import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
 import javax.swing.JPopupMenu;
+import java.awt.geom.AffineTransform;
+import org.bytedeco.opencv.opencv_core.Point2f;
+import static org.bytedeco.opencv.global.opencv_core.*;
 
 /**
  *
@@ -487,52 +490,117 @@ private record FilterContext(
     long recordStartTime
 ) {}
 
+private record TrackedFace(double centerX, double centerY, double width, double height, double angleDeg) {}
+
 private static class FaceSmoother {
-    private static final double ALPHA = 0.45; // Lower = smoother (0.3-0.5), Higher = snappier
+    private static final double ALPHA = 0.45;
+    private static final double ANGLE_ALPHA = 0.35;
     private static final int MAX_MISSED_FRAMES = 6;
+    private static final double[] ALL_ANGLES = {0, -30, 30, -60, 60, -90, 90, -135, 135, 180};
+
+    private final RectVector rectBuffer = new RectVector();
+    private final Mat rotatedGray = new Mat();
 
     private boolean hasTrack = false;
-    private double smoothX, smoothY, smoothW, smoothH;
+    private double smoothX, smoothY, smoothW, smoothH, smoothAngle;
+    private double lastDetectedAngle = 0;
     private int missedFrames = 0;
 
-    public Rect update(RectVector detectedFaces) {
-        if (detectedFaces != null && detectedFaces.size() > 0) {
-            // Pick the largest detected face (ignores small background false positives)
-            Rect best = detectedFaces.get(0);
-            int bestArea = best.width() * best.height();
-            for (long i = 1; i < detectedFaces.size(); i++) {
-                Rect candidate = detectedFaces.get(i);
-                int area = candidate.width() * candidate.height();
-                if (area > bestArea) {
-                    best = candidate;
-                    bestArea = area;
-                }
+    public TrackedFace update(CascadeClassifier detector, Mat smallGray) {
+        if (detector == null || detector.empty() || smallGray == null || smallGray.empty()) {
+            return null;
+        }
+
+        // Prioritize the last known angle and its immediate neighbors first
+        double[] searchOrder = buildPrioritizedAngles();
+
+        double cx = smallGray.cols() / 2.0;
+        double cy = smallGray.rows() / 2.0;
+        Point2f center = new Point2f((float) cx, (float) cy);
+
+        boolean found = false;
+        double bestOrigX = 0, bestOrigY = 0, bestOrigW = 0, bestOrigH = 0, bestAngle = 0;
+
+        for (double angle : searchOrder) {
+            Mat targetMat;
+            Mat rotMatrix = null;
+
+            if (angle == 0) {
+                targetMat = smallGray;
+            } else {
+                rotMatrix = getRotationMatrix2D(center, angle, 1.0);
+                warpAffine(smallGray, rotatedGray, rotMatrix, smallGray.size());
+                targetMat = rotatedGray;
             }
 
-            double rawX = best.x() * 2.0;
-            double rawY = best.y() * 2.0;
-            double rawW = best.width() * 2.0;
-            double rawH = best.height() * 2.0;
+            // Stricter minNeighbors (5) and minSize (45x45) prevent false positives at steep angles
+            detector.detectMultiScale(targetMat, rectBuffer, 1.15, 5, 0,
+                    new org.bytedeco.opencv.opencv_core.Size(45, 45),
+                    new org.bytedeco.opencv.opencv_core.Size());
 
+            if (rectBuffer.size() > 0) {
+                // Pick the largest face at this angle
+                Rect best = rectBuffer.get(0);
+                int bestArea = best.width() * best.height();
+                for (long i = 1; i < rectBuffer.size(); i++) {
+                    Rect c = rectBuffer.get(i);
+                    int area = c.width() * c.height();
+                    if (area > bestArea) {
+                        best = c;
+                        bestArea = area;
+                    }
+                }
+
+                double rcx = best.x() + best.width() / 2.0;
+                double rcy = best.y() + best.height() / 2.0;
+                double rad = Math.toRadians(angle);
+                double dx = rcx - cx;
+                double dy = rcy - cy;
+
+                bestOrigX = (cx + dx * Math.cos(rad) - dy * Math.sin(rad)) * 2.0;
+                bestOrigY = (cy + dx * Math.sin(rad) + dy * Math.cos(rad)) * 2.0;
+                bestOrigW = best.width() * 2.0;
+                bestOrigH = best.height() * 2.0;
+                bestAngle = angle;
+                found = true;
+            }
+
+            if (rotMatrix != null) {
+                rotMatrix.release();
+            }
+            if (found) {
+                break; // Stop immediately once found
+            }
+        }
+
+        center.deallocate();
+
+        if (found) {
+            lastDetectedAngle = bestAngle;
             if (!hasTrack) {
-                smoothX = rawX;
-                smoothY = rawY;
-                smoothW = rawW;
-                smoothH = rawH;
+                smoothX = bestOrigX;
+                smoothY = bestOrigY;
+                smoothW = bestOrigW;
+                smoothH = bestOrigH;
+                smoothAngle = bestAngle;
                 hasTrack = true;
             } else {
-                // Snap immediately if user moved very far, otherwise smooth
-                double jumpDist = Math.hypot(rawX - smoothX, rawY - smoothY);
-                if (jumpDist > rawW * 0.8) {
-                    smoothX = rawX;
-                    smoothY = rawY;
-                    smoothW = rawW;
-                    smoothH = rawH;
+                double jumpDist = Math.hypot(bestOrigX - smoothX, bestOrigY - smoothY);
+                if (jumpDist > bestOrigW * 0.85) {
+                    smoothX = bestOrigX;
+                    smoothY = bestOrigY;
+                    smoothW = bestOrigW;
+                    smoothH = bestOrigH;
+                    smoothAngle = bestAngle;
                 } else {
-                    smoothX += ALPHA * (rawX - smoothX);
-                    smoothY += ALPHA * (rawY - smoothY);
-                    smoothW += ALPHA * (rawW - smoothW);
-                    smoothH += ALPHA * (rawH - smoothH);
+                    smoothX += ALPHA * (bestOrigX - smoothX);
+                    smoothY += ALPHA * (bestOrigY - smoothY);
+                    smoothW += ALPHA * (bestOrigW - smoothW);
+                    smoothH += ALPHA * (bestOrigH - smoothH);
+
+                    // Shortest-path angular interpolation (handles 180 <-> -135 wrap cleanly)
+                    double angleDiff = ((bestAngle - smoothAngle + 540) % 360) - 180;
+                    smoothAngle += ANGLE_ALPHA * angleDiff;
                 }
             }
             missedFrames = 0;
@@ -546,8 +614,51 @@ private static class FaceSmoother {
             return null;
         }
 
-        return new Rect((int) Math.round(smoothX), (int) Math.round(smoothY),
-                (int) Math.round(smoothW), (int) Math.round(smoothH));
+        return new TrackedFace(smoothX, smoothY, smoothW, smoothH, smoothAngle);
+    }
+
+    private double[] buildPrioritizedAngles() {
+        if (!hasTrack) return ALL_ANGLES;
+        // Put lastDetectedAngle first so locked tracking only needs 1 cascade pass
+        double[] ordered = new double[ALL_ANGLES.length];
+        ordered[0] = lastDetectedAngle;
+        int idx = 1;
+        for (double a : ALL_ANGLES) {
+            if (a != lastDetectedAngle) {
+                ordered[idx++] = a;
+            }
+        }
+        return ordered;
+    }
+
+    public static void drawRotatedAsset(
+            Graphics2D g2d,
+            BufferedImage asset,
+            TrackedFace face,
+            double widthScale,
+            double heightScale,
+            double offsetYRatio) {
+
+        AffineTransform oldTransform = g2d.getTransform();
+
+        g2d.translate(face.centerX(), face.centerY());
+        g2d.rotate(Math.toRadians(face.angleDeg()));
+
+        int drawW = (int) (face.width() * widthScale);
+        int drawH = (int) (face.height() * heightScale);
+        int drawX = -drawW / 2;
+        int drawY = (int) (-face.height() / 2.0 + face.height() * offsetYRatio);
+
+        if (asset != null) {
+            g2d.drawImage(asset, drawX, drawY, drawW, drawH, null);
+        } else {
+            g2d.setColor(Color.BLACK);
+            g2d.fillRect(drawX, drawY, drawW, drawH / 4);
+            g2d.fillRect(drawX + (int) (drawW * 0.08), drawY, (int) (drawW * 0.36), drawH);
+            g2d.fillRect(drawX + (int) (drawW * 0.56), drawY, (int) (drawW * 0.36), drawH);
+        }
+
+        g2d.setTransform(oldTransform);
     }
 }
 
@@ -701,36 +812,15 @@ private static class ShadesFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
-                new org.bytedeco.opencv.opencv_core.Size(40, 40),
-                new org.bytedeco.opencv.opencv_core.Size());
-
-        Graphics2D g2d = ctx.image().createGraphics();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-
-        Rect face = faceSmoother.update(detectedFaces);
+        TrackedFace face = faceSmoother.update(faceDetector, smallGray);
         if (face != null) {
-            int fx = face.x();
-            int fy = face.y();
-            int fw = face.width();
-            int fh = face.height();
-
-            int shadesW = (int) (fw * 0.90);
-            int shadesH = (int) (fh * 0.30);
-            int shadesX = fx + (fw - shadesW) / 2;
-            int shadesY = fy + (int) (fh * 0.24);
-
-            if (imgShades != null) {
-                g2d.drawImage(imgShades, shadesX, shadesY, shadesW, shadesH, null);
-            } else {
-                g2d.setColor(Color.BLACK);
-                g2d.fillRect(shadesX, shadesY, shadesW, shadesH / 4);
-                g2d.fillRect(shadesX + (int) (shadesW * 0.08), shadesY, (int) (shadesW * 0.36), shadesH);
-                g2d.fillRect(shadesX + (int) (shadesW * 0.56), shadesY, (int) (shadesW * 0.36), shadesH);
-            }
+            Graphics2D g2d = ctx.image().createGraphics();
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        
+            FaceSmoother.drawRotatedAsset(g2d, imgShades, face, 0.90, 0.30, 0.24);
+        
+            g2d.dispose();
         }
-
-        g2d.dispose();
     }
 }
 
@@ -799,36 +889,15 @@ private static class DogFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
-                new org.bytedeco.opencv.opencv_core.Size(40, 40),
-                new org.bytedeco.opencv.opencv_core.Size());
-
-        Graphics2D g2d = ctx.image().createGraphics();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-
-        Rect face = faceSmoother.update(detectedFaces);
+        TrackedFace face = faceSmoother.update(faceDetector, smallGray);
         if (face != null) {
-            int fx = face.x();
-            int fy = face.y();
-            int fw = face.width();
-            int fh = face.height();
-
-            int dogW = (int) (fw * 1.35);
-            int dogH = (int) (fh * 1.15);
-            int dogX = fx + (fw - dogW) / 2;
-            int dogY = fy - (int) (fh * 0.40);
-
-            if (imgDog != null) {
-                g2d.drawImage(imgDog, dogX, dogY, dogW, dogH, null);
-            } else {
-                g2d.setColor(Color.BLACK);
-                g2d.fillRect(dogX, dogY, dogW, dogH / 4);
-                g2d.fillRect(dogX + (int) (dogW * 0.08), dogY, (int) (dogW * 0.36), dogH);
-                g2d.fillRect(dogX + (int) (dogW * 0.56), dogY, (int) (dogW * 0.36), dogH);
-            }
+            Graphics2D g2d = ctx.image().createGraphics();
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+    
+            FaceSmoother.drawRotatedAsset(g2d, imgDog, face, 1.35, 1.15, -0.40);
+        
+            g2d.dispose();
         }
-
-        g2d.dispose();
     }
 }
 
@@ -880,36 +949,15 @@ private static class NameKierFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
-                new org.bytedeco.opencv.opencv_core.Size(40, 40),
-                new org.bytedeco.opencv.opencv_core.Size());
-
-        Graphics2D g2d = ctx.image().createGraphics();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-
-        Rect face = faceSmoother.update(detectedFaces);
+        TrackedFace face = faceSmoother.update(faceDetector, smallGray);
         if (face != null) {
-            int fx = face.x();
-            int fy = face.y();
-            int fw = face.width();
-            int fh = face.height();
-
-            int nameKierW = (int) (fw * 0.90);
-            int nameKierH = (int) (fh * 0.30);
-            int nameKierX = fx + (fw - nameKierW) / 2;
-            int nameKierY = fy - (int) (fh * 0.40);
-
-            if (imgNameKier != null) {
-                g2d.drawImage(imgNameKier, nameKierX, nameKierY, nameKierW, nameKierH, null);
-            } else {
-                g2d.setColor(Color.BLACK);
-                g2d.fillRect(nameKierX, nameKierY, nameKierW, nameKierH / 4);
-                g2d.fillRect(nameKierX + (int) (nameKierW * 0.08), nameKierY, (int) (nameKierW * 0.36), nameKierH);
-                g2d.fillRect(nameKierX + (int) (nameKierW * 0.56), nameKierY, (int) (nameKierW * 0.36), nameKierH);
-            }
-        }
-
-        g2d.dispose();
+            Graphics2D g2d = ctx.image().createGraphics();
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        
+            FaceSmoother.drawRotatedAsset(g2d, imgNameKier, face, 0.90, 0.30, -0.40);
+            
+            g2d.dispose();
+        }  
     }
 }
 
@@ -961,36 +1009,15 @@ private static class GuessWhoFilter extends Filter {
         );
         equalizeHist(smallGray, smallGray);
 
-        faceDetector.detectMultiScale(smallGray, detectedFaces, 1.1, 5, 0,
-                new org.bytedeco.opencv.opencv_core.Size(40, 40),
-                new org.bytedeco.opencv.opencv_core.Size());
-
-        Graphics2D g2d = ctx.image().createGraphics();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-
-        Rect face = faceSmoother.update(detectedFaces);
+        TrackedFace face = faceSmoother.update(faceDetector, smallGray);
         if (face != null) {
-            int fx = face.x();
-            int fy = face.y();
-            int fw = face.width();
-            int fh = face.height();
-
-            int handsW = (int) (fw * 1.20);
-            int handsH = (int) (fh * 1);
-            int handsX = fx + (fw - handsW) / 2;
-            int handsY = fy + (int) (fh * 0.01);
-
-            if (imgHands != null) {
-                g2d.drawImage(imgHands, handsX, handsY, handsW, handsH, null);
-            } else {
-                g2d.setColor(Color.BLACK);
-                g2d.fillRect(handsX, handsY, handsW, handsH / 4);
-                g2d.fillRect(handsX + (int) (handsW * 0.08), handsY, (int) (handsW * 0.36), handsH);
-                g2d.fillRect(handsX + (int) (handsW * 0.56), handsY, (int) (handsW * 0.36), handsH);
-            }
-        }
-
-        g2d.dispose();
+            Graphics2D g2d = ctx.image().createGraphics();
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        
+            FaceSmoother.drawRotatedAsset(g2d, imgHands, face, 1.20, 1.00, 0.01);
+            
+            g2d.dispose();
+        } 
     }
 }
 
