@@ -46,6 +46,11 @@ import org.bytedeco.opencv.opencv_core.Rect;
 import org.bytedeco.opencv.opencv_core.RectVector;
 import org.bytedeco.opencv.opencv_objdetect.CascadeClassifier;
 import static org.bytedeco.opencv.global.opencv_imgproc.*;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import javax.swing.JMenuItem;
+import javax.swing.JOptionPane;
+import javax.swing.JPopupMenu;
 
 /**
  *
@@ -314,16 +319,7 @@ private JPanel createGalleryCard(File file, MediaDatabase.MediaItem meta) {
         thumbLbl.setText(isVideo ? "[VIDEO]" : "[PHOTO]");
         thumbLbl.setForeground(Color.GRAY);
     }
-    thumbLbl.addMouseListener(new MouseAdapter() {
-        @Override
-        public void mouseClicked(MouseEvent e) {
-            try {
-                if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(file);
-            } catch (IOException ex) {
-                logger.log(java.util.logging.Level.WARNING, "Unable to open file", ex);
-            }
-        }
-    });
+    
     item.add(thumbLbl, BorderLayout.CENTER);
 
     // Bottom: Filename + Filter metadata
@@ -341,10 +337,147 @@ private JPanel createGalleryCard(File file, MediaDatabase.MediaItem meta) {
     footer.add(nameLbl);
     footer.add(metaLbl);
     item.add(footer, BorderLayout.SOUTH);
+    
+    MouseAdapter cardMouseAdapter = new MouseAdapter() {
+        private boolean popupShown = false;
+
+        @Override
+        public void mouseClicked(MouseEvent e) {
+            if (SwingUtilities.isLeftMouseButton(e) && !e.isPopupTrigger()) {
+                try {
+                    if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(file);
+                } catch (IOException ex) {
+                    logger.log(java.util.logging.Level.WARNING, "Unable to open file", ex);
+                }
+            }
+        }
+
+        @Override
+        public void mousePressed(MouseEvent e) {
+            popupShown = false;
+            handlePopup(e);
+        }
+
+        @Override
+        public void mouseReleased(MouseEvent e) {
+            handlePopup(e);
+        }
+
+        private void handlePopup(MouseEvent e) {
+            if (!popupShown && (e.isPopupTrigger() || SwingUtilities.isRightMouseButton(e))) {
+                popupShown = true;
+                showGalleryContextMenu(e.getComponent(), e.getX(), e.getY(), file, meta);
+            }
+        }
+    };
+
+    item.addMouseListener(cardMouseAdapter);
+    topBar.addMouseListener(cardMouseAdapter);
+    dateLbl.addMouseListener(cardMouseAdapter);
+    thumbLbl.addMouseListener(cardMouseAdapter);
+    footer.addMouseListener(cardMouseAdapter);
+    nameLbl.addMouseListener(cardMouseAdapter);
+    metaLbl.addMouseListener(cardMouseAdapter);
 
     return item;
 }
     
+private void showGalleryContextMenu(java.awt.Component invoker, int x, int y, File file, MediaDatabase.MediaItem meta) {
+    JPopupMenu popupMenu = new JPopupMenu();
+
+    JMenuItem viewMetaItem = new JMenuItem("View Metadata");
+    JMenuItem openDirItem = new JMenuItem("Open Media Directory");
+    JMenuItem deleteItem = new JMenuItem("Delete File");
+
+    viewMetaItem.addActionListener(e -> showMetadataDialog(file, meta));
+    openDirItem.addActionListener(e -> openMediaDirectory(file));
+    deleteItem.addActionListener(e -> confirmAndDelete(file));
+
+    popupMenu.add(viewMetaItem);
+    popupMenu.add(openDirItem);
+    popupMenu.addSeparator();
+    popupMenu.add(deleteItem);
+
+    popupMenu.show(invoker, x, y);
+}
+
+private void showMetadataDialog(File file, MediaDatabase.MediaItem meta) {
+    if (file == null || !file.exists()) {
+        JOptionPane.showMessageDialog(this, "File no longer exists on disk.", "Error", JOptionPane.ERROR_MESSAGE);
+        return;
+    }
+
+    try {
+        BasicFileAttributes attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+        String sizeFormatted = String.format("%.2f KB", attrs.size() / 1024.0);
+
+        String message = String.format(
+                "<html><b>File Name:</b> %s<br>" +
+                "<b>Media Type:</b> %s<br>" +
+                "<b>Size:</b> %s<br>" +
+                "<b>Captured At:</b> %s<br>" +
+                "<b>Filter / Note:</b> %s<br>" +
+                "<b>Favorites:</b> %s<br>" +
+                "<b>Path:</b> %s</html>",
+                file.getName(),
+                meta.mediaType(),
+                sizeFormatted,
+                meta.capturedAt().format(DISPLAY_DATE_FMT),
+                meta.metadataNote(),
+                meta.favorite() ? "Yes ★" : "No",
+                file.getAbsolutePath()
+        );
+
+        JOptionPane.showMessageDialog(this, message, "Media Metadata", JOptionPane.INFORMATION_MESSAGE);
+    } catch (IOException ex) {
+        JOptionPane.showMessageDialog(this, "Could not read file attributes: " + ex.getMessage(),
+                "Metadata Error", JOptionPane.ERROR_MESSAGE);
+    }
+}
+
+private void openMediaDirectory(File file) {
+    if (file == null || !file.exists()) {
+        JOptionPane.showMessageDialog(this, "File not found.", "Error", JOptionPane.ERROR_MESSAGE);
+        return;
+    }
+
+    try {
+        if (Desktop.isDesktopSupported()) {
+            File parentDir = file.getParentFile();
+            if (parentDir != null && parentDir.exists()) {
+                Desktop.getDesktop().open(parentDir);
+            }
+        }
+    } catch (IOException ex) {
+        JOptionPane.showMessageDialog(this, "Failed to open directory: " + ex.getMessage(),
+                "Error", JOptionPane.ERROR_MESSAGE);
+    }
+}
+
+private void confirmAndDelete(File file) {
+    int choice = JOptionPane.showConfirmDialog(
+            this,
+            "Permanently delete \"" + file.getName() + "\"?",
+            "Confirm Delete",
+            JOptionPane.YES_NO_OPTION,
+            JOptionPane.WARNING_MESSAGE
+    );
+
+    if (choice == JOptionPane.YES_OPTION) {
+        try {
+            if (Files.deleteIfExists(file.toPath())) {
+                mediaDb.syncExistingFiles(MEDIA_DIR);
+                refreshGallery();
+            }
+        } catch (IOException ex) {
+            JOptionPane.showMessageDialog(this,
+                    "Could not delete file: " + ex.getMessage(),
+                    "Delete Failed",
+                    JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
 private record FilterContext(
     Frame rawFrame,
     BufferedImage image,
